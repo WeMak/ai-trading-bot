@@ -1,0 +1,11 @@
+numpy>=1.26,<3
+opencv-python>=4.9,<5
+mss>=9.0
+Flask>=3.0,<4
+Flask-SocketIO>=5.3.6,<6
+python-socketio>=5.11,<6
+python-engineio>=4.9,<5
+simple-websocket>=1.0
+wsproto>=1.2
+pyinstaller>=6.6
+pyinstaller-hooks-contrib>=2024.6
