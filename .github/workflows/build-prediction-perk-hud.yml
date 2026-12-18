@@ -1,0 +1,44 @@
+name: Build PredictionPerkHUD.exe
+
+on:
+  push:
+    paths:
+      - "prediction_perk_hud/**"
+      - ".github/workflows/build-prediction-perk-hud.yml"
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: prediction_perk_hud
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install deps
+        run: |
+          python -m pip install --upgrade pip wheel setuptools
+          pip install -r requirements.txt
+      - name: Build
+        run: pyinstaller --noconfirm --clean PredictionPerkHUD.spec
+      - name: Smoke test (server + capture)
+        shell: pwsh
+        run: |
+          '{"show_monitor": false, "port": 5077}' | Set-Content dist\config.json
+          $p = Start-Process dist\PredictionPerkHUD.exe -PassThru -WorkingDirectory dist
+          $ok = $false
+          foreach ($i in 1..30) {
+            Start-Sleep 2
+            try { $r = Invoke-RestMethod http://127.0.0.1:5077/health; if ($r.ok) { $ok = $true; break } } catch {}
+          }
+          Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+          if (-not $ok) { throw "EXE did not serve /health" }
+          Remove-Item dist\config.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PredictionPerkHUD
+          path: prediction_perk_hud/dist/PredictionPerkHUD.exe
+          retention-days: 30
