@@ -7,6 +7,10 @@ Controls (Monitor window):
   + / -        grow / shrink capture area
   C            manual calibration: click wheel CENTER, ball-track RIM, then the green 0 pocket
   A            auto-detect wheel again
+  V            start/stop recording the capture area (recordings/*.mp4)
+  S            print accuracy table (also at http://localhost:5000/stats)
+  0-9 + ENTER  type the winning number after each spin (X = skip)
+  Drag a recording onto the EXE to replay it through the engine.
   Q / Esc      quit (settings are saved to config.json)
 
 Engine (deterministic, no injected randomness):
@@ -163,6 +167,7 @@ class WheelAB:
         self.hits = 0
         self._hist = []      # (t, unwrapped angle)
         self._t = None
+        self._rejects = 0
 
     def step(self, z, dt, t):
         if self.theta is not None:
@@ -170,14 +175,22 @@ class WheelAB:
         self._t = t
         if z is None:
             return
+        if self._hist and t - self._hist[-1][0] > 1.0:
+            self._hist = []          # lost the zero for >1 s: re-acquire from scratch
         if not self._hist:
             self._hist.append((t, z))
+            self._rejects = 0
             self.theta, self.hits = z, 1
             return
         pred = self.theta
         uz = pred + wrap_pi(z - pred)
         if self.hits >= 5 and abs(uz - pred) > 0.6:
-            return  # outlier
+            self._rejects += 1
+            if self._rejects >= 8:   # consistent jump (camera cut / re-spin): re-lock
+                self._hist, self.hits = [(t, z)], 1
+                self.theta, self.omega, self._rejects = z, 0.0, 0
+            return
+        self._rejects = 0
         self._hist.append((t, uz))
         while self._hist and t - self._hist[0][0] > self.WINDOW_S:
             self._hist.pop(0)
@@ -548,6 +561,39 @@ def index():
     return render_template_string(OVERLAY_HTML, level=CFG.get("perk_level", "gold"))
 
 
+STATS_HTML = r"""
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>Prediction accuracy</title>
+<meta http-equiv="refresh" content="10">
+<style>body{font-family:Segoe UI,system-ui,sans-serif;background:#0b0f1a;color:#ddd;padding:20px}
+table{border-collapse:collapse}td,th{border:1px solid #333;padding:6px 10px;text-align:right}
+th{background:#1a2133;color:#ffaa00}.good{color:#3f6}.bad{color:#f55}</style></head><body>
+<h2>Prediction accuracy vs random &mdash; {{ st.spins_with_result }} spins with results</h2>
+<p>Each row: the prediction as it stood N seconds before the drop, scored against the number you typed in.
+"Random" is what blind guessing scores. Beating random by a few % over fewer than ~200 spins is noise.</p>
+<table><tr><th>Lead</th><th>Spins</th><th>Exact</th><th>Random</th><th>In zone</th><th>Random</th>
+<th>Within &plusmn;3</th><th>Random</th><th>Avg miss (pockets)</th><th>Median signed miss</th></tr>
+{% for r in st.by_lead %}<tr><td>{{ r.lead_s }}s</td><td>{{ r.n }}</td>
+<td class="{{ 'good' if r.exact_pct > r.exact_random_pct else 'bad' }}">{{ r.exact_pct }}%</td><td>{{ r.exact_random_pct }}%</td>
+<td class="{{ 'good' if r.zone_pct > r.zone_random_pct else 'bad' }}">{{ r.zone_pct }}%</td><td>{{ r.zone_random_pct }}%</td>
+<td class="{{ 'good' if r.within_3_pct > r.within_3_random_pct else 'bad' }}">{{ r.within_3_pct }}%</td><td>{{ r.within_3_random_pct }}%</td>
+<td>{{ r.mean_abs_err }}</td><td>{{ r.median_err }}</td></tr>{% endfor %}</table>
+<p>Random average miss is ~9.2 pockets. A consistent median signed miss suggests a bounce_offset_pockets value.</p>
+</body></html>
+"""
+LOGGER = None
+
+
+@app.route("/stats")
+def stats_page():
+    st = (LOGGER or SpinLogger()).stats()
+    return render_template_string(STATS_HTML, st=st)
+
+
+@app.route("/stats.json")
+def stats_json():
+    return (LOGGER or SpinLogger()).stats()
+
+
 @app.route("/health")
 def health():
     return {"ok": True}
@@ -576,13 +622,220 @@ def pause_exit():
 
 
 # ---------------------------------------------------------------------------
+# Data collection: spin logger, recorder, replay source
+# ---------------------------------------------------------------------------
+LEADS = [10, 8, 6, 5, 4, 3, 2, 1]
+SPIN_LOG = os.path.join(APP_DIR, "spins.jsonl")
+REC_DIR = os.path.join(APP_DIR, "recordings")
+POS = {n: i for i, n in enumerate(WHEEL_ORDER)}
+
+
+def pocket_dist(pred, actual):
+    """Signed distance in wheel order (pockets clockwise from pred to actual), -18..18."""
+    d = (POS[actual] - POS[pred]) % NUM_POCKETS
+    return d - NUM_POCKETS if d > NUM_POCKETS // 2 else d
+
+
+class SpinLogger:
+    """Snapshots the prediction at fixed lead times each spin; you type the real result."""
+
+    def __init__(self, path=SPIN_LOG):
+        self.path = path
+        self.cur = None
+        self.awaiting = None
+        self.entry = ""
+        self.msg = ""
+        self.next_id = 1 + sum(1 for _ in self._read())
+
+    def _read(self):
+        if not os.path.exists(self.path):
+            return []
+        out = []
+        with open(self.path, "r", encoding="utf-8") as f:
+            for ln in f:
+                try:
+                    out.append(json.loads(ln))
+                except ValueError:
+                    pass
+        return out
+
+    def _write(self, spin):
+        with open(self.path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(spin) + "\n")
+
+    def observe(self, engine, t):
+        p = engine.last_pred
+        if p:
+            if self.cur is None:
+                self.cur = {"id": self.next_id, "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+                            "first_t_drop": p["t_drop"], "snaps": {}, "result": None,
+                            "perk_level": engine.cfg["perk_level"],
+                            "bounce_offset": engine.cfg["bounce_offset_pockets"]}
+                self.next_id += 1
+            self.cur["last_seen"] = t
+            for L in LEADS:
+                k = str(L)
+                if k not in self.cur["snaps"] and p["t_drop"] <= L:
+                    self.cur["snaps"][k] = {
+                        "t_drop": p["t_drop"], "center": p["center_pocket"], "zone": p["target_pockets"],
+                        "spread": p["spread"], "ball_rps": p["ball_rps"], "decel": p["decel"],
+                        "wheel_rpm": round(abs(engine.wheel.omega) * 60 / TWO_PI, 2)}
+        elif self.cur is not None and t - self.cur["last_seen"] > 1.0:
+            self.cur.pop("last_seen", None)
+            if self.awaiting is not None:      # previous spin never got a result: keep it, result null
+                self._write(self.awaiting)
+            self.awaiting, self.cur, self.entry = self.cur, None, ""
+            self.msg = f"Spin #{self.awaiting['id']} ended - type result 0-36 + ENTER (X = skip)"
+
+    def key(self, ch):
+        if self.awaiting is None:
+            return False
+        if ord("0") <= ch <= ord("9") and len(self.entry) < 2:
+            self.entry += chr(ch)
+        elif ch == 8:
+            self.entry = self.entry[:-1]
+        elif ch in (13, 10) and self.entry:
+            n = int(self.entry)
+            if 0 <= n <= 36:
+                self.awaiting["result"] = n
+                self._write(self.awaiting)
+                s = self.awaiting["snaps"].get("3") or next(iter(self.awaiting["snaps"].values()), None)
+                hit = f" | 3s call {s['center']} (off {pocket_dist(s['center'], n):+d})" if s else ""
+                self.msg = f"Logged spin #{self.awaiting['id']} = {n}{hit}"
+                self.awaiting = None
+            self.entry = ""
+        elif ch in (ord("x"), ord("X")):
+            self._write(self.awaiting)
+            self.msg = f"Spin #{self.awaiting['id']} saved without result"
+            self.awaiting, self.entry = None, ""
+        else:
+            return False
+        return True
+
+    def prompt(self):
+        if self.awaiting is not None:
+            return f"RESULT for spin #{self.awaiting['id']}: [{self.entry or '__'}]  ENTER=save  X=skip"
+        return self.msg
+
+    def stats(self):
+        spins = [s for s in self._read() if s.get("result") is not None]
+        rows = []
+        for L in LEADS:
+            k = str(L)
+            errs, exact, zone, zsz = [], 0, 0, 0
+            for s in spins:
+                sn = s["snaps"].get(k)
+                if not sn:
+                    continue
+                d = pocket_dist(sn["center"], s["result"])
+                errs.append(d)
+                exact += d == 0
+                zone += s["result"] in sn["zone"]
+                zsz = len(sn["zone"])
+            n = len(errs)
+            if not n:
+                continue
+            rows.append({
+                "lead_s": L, "n": n,
+                "exact_pct": round(100 * exact / n, 1), "exact_random_pct": round(100 / 37, 1),
+                "zone_pct": round(100 * zone / n, 1), "zone_random_pct": round(100 * zsz / 37, 1),
+                "mean_abs_err": round(float(np.mean(np.abs(errs))), 2),
+                "median_err": float(np.median(errs)),
+                "within_3_pct": round(100 * float(np.mean(np.abs(errs) <= 3)), 1),
+                "within_3_random_pct": round(100 * 7 / 37, 1),
+            })
+        return {"spins_with_result": len(spins), "by_lead": rows}
+
+
+class Recorder:
+    def __init__(self):
+        self.vw = None
+        self.ts = None
+        self.path = None
+        self.size = None
+
+    @property
+    def on(self): return self.vw is not None
+
+    def start(self, size):
+        os.makedirs(REC_DIR, exist_ok=True)
+        self.path = os.path.join(REC_DIR, time.strftime("rec_%Y%m%d_%H%M%S.mp4"))
+        self.vw = cv2.VideoWriter(self.path, cv2.VideoWriter_fourcc(*"mp4v"), 30, size)
+        self.ts = open(self.path + ".ts", "w")
+        self.size = size
+        print(f"[+] Recording -> {self.path}")
+
+    def write(self, frame, t):
+        if self.vw is None:
+            return
+        if (frame.shape[1], frame.shape[0]) != self.size:
+            self.stop()
+            return
+        self.vw.write(frame)
+        self.ts.write(f"{t:.6f}\n")
+
+    def stop(self):
+        if self.vw is not None:
+            self.vw.release()
+            self.ts.close()
+            print(f"[+] Recording saved: {self.path}")
+        self.vw = None
+
+
+class VideoSource:
+    """Replays a recording (or any video) at its real pace through the same pipeline."""
+
+    def __init__(self, path):
+        self.path = path
+        self.frame_queue = Queue(maxsize=2)
+        self.error = None
+        self.done = False
+        self.running = True
+        ts_path = path + ".ts"
+        self.ts = None
+        if os.path.exists(ts_path):
+            with open(ts_path) as f:
+                self.ts = [float(x) for x in f if x.strip()]
+        threading.Thread(target=self._loop, name="replay", daemon=True).start()
+
+    def set_bbox(self, bbox):
+        pass
+
+    def _loop(self):
+        cap = cv2.VideoCapture(self.path)
+        if not cap.isOpened():
+            self.error = RuntimeError(f"cannot open {self.path}")
+            return
+        fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+        i, t0_wall, t0_vid = 0, time.perf_counter(), None
+        while self.running:
+            ok, frame = cap.read()
+            if not ok:
+                break
+            tv = self.ts[i] if self.ts and i < len(self.ts) else i / fps
+            if t0_vid is None:
+                t0_vid = tv
+            delay = (tv - t0_vid) - (time.perf_counter() - t0_wall)
+            if delay > 0:
+                time.sleep(delay)
+            self.frame_queue.put((frame, tv, None))
+            i += 1
+        cap.release()
+        self.done = True
+        print("[+] Replay finished")
+
+    def stop(self):
+        self.running = False
+
+
+# ---------------------------------------------------------------------------
 # GUI helpers
 # ---------------------------------------------------------------------------
-KEY_LEFT = {2424832, 65361, 81}
-KEY_UP = {2490368, 65362, 82}
-KEY_RIGHT = {2555904, 65363, 83}
-KEY_DOWN = {2621440, 65364, 84}
-MON_WIN = "Monitor  [R]area [Arrows]move [+/-]size [C]calibrate [A]auto [Q]quit"
+KEY_LEFT = {2424832, 65361}
+KEY_UP = {2490368, 65362}
+KEY_RIGHT = {2555904, 65363}
+KEY_DOWN = {2621440, 65364}
+MON_WIN = "Monitor  [R]area [Arrows]move [+/-]size [C]calib [A]auto [V]record [S]stats [Q]quit"
 TUNE_WIN = "Tuning"
 
 
@@ -630,30 +883,37 @@ def hud_text(frame, lines):
 # Main
 # ---------------------------------------------------------------------------
 def main():
-    global CFG
+    global CFG, LOGGER
     CFG = load_config()
     cfg = CFG
+    replay = next((a for a in sys.argv[1:] if os.path.isfile(a)), None)
     port = int(cfg["port"])
     if not port_free(port):
         print(f"[!] Port {port} busy. Edit 'port' in {CONFIG_PATH}.")
         pause_exit()
         return
 
-    print(f"[+] Overlay: http://localhost:{port}  (Streamlabs Browser Source 350x400)")
+    print(f"[+] Overlay: http://localhost:{port}   Accuracy: http://localhost:{port}/stats")
     print(f"[+] Config:  {CONFIG_PATH}")
-    print("[+] Monitor keys: R=drag area, arrows=move, +/-=size, C=calibrate, A=auto, Q=quit")
+    print(f"[+] Spin log: {SPIN_LOG}")
+    print("[+] Keys: R area, arrows move, +/- size, C calibrate, A auto, V record, S stats, Q quit")
+    print("[+] After each spin: type the winning number + ENTER in the Monitor window (X = skip)")
+    if replay:
+        print(f"[+] REPLAY MODE: {replay}")
 
     threading.Thread(target=run_server, args=(cfg["host"], port), name="web", daemon=True).start()
 
     show = bool(cfg["show_monitor"])
-    if show and cfg.get("calib") is None:
+    if show and not replay and cfg.get("calib") is None:
         bb = pick_region(cfg)
         if bb:
             cfg["capture_bbox"] = bb
             save_config(cfg)
 
-    capture = AsyncCapture(cfg["capture_bbox"])
+    source = VideoSource(replay) if replay else AsyncCapture(cfg["capture_bbox"])
     engine = Engine(cfg)
+    logger = LOGGER = SpinLogger()
+    rec = Recorder()
     mc = ManualCalib()
     if show:
         cv2.namedWindow(MON_WIN, cv2.WINDOW_NORMAL)
@@ -665,32 +925,50 @@ def main():
     last_frame = None
 
     def move_bbox(dx=0, dy=0, dw=0):
+        if replay:
+            return
         bb = cfg["capture_bbox"]
-        bb["left"] += dx
-        bb["top"] += dy
+        bb["left"] += dx - dw // 2
+        bb["top"] += dy - dw // 2
         bb["width"] = max(200, bb["width"] + dw)
         bb["height"] = max(200, bb["height"] + dw)
-        bb["left"] -= dw // 2
-        bb["top"] -= dw // 2
-        capture.set_bbox(bb)
-        engine.set_calib(engine.calib["cx"] - dx + dw // 2, engine.calib["cy"] - dy + dw // 2,
-                         engine.calib["r"]) if engine.calib else engine.reset_tracking()
+        source.set_bbox(bb)
+        rec.stop()
+        if engine.calib:
+            engine.set_calib(engine.calib["cx"] - dx + dw // 2, engine.calib["cy"] - dy + dw // 2,
+                             engine.calib["r"])
+        else:
+            engine.reset_tracking()
+
+    def print_stats():
+        st = logger.stats()
+        print(f"\n=== Accuracy ({st['spins_with_result']} spins with results) ===")
+        print(" lead  n   exact(rand)   zone(rand)    +/-3(rand)   avg miss  median miss")
+        for r in st["by_lead"]:
+            print(f" {r['lead_s']:>3}s {r['n']:>3}  {r['exact_pct']:>5}%({r['exact_random_pct']}%)"
+                  f"  {r['zone_pct']:>5}%({r['zone_random_pct']}%)  {r['within_3_pct']:>5}%({r['within_3_random_pct']}%)"
+                  f"   {r['mean_abs_err']:>5}     {r['median_err']:+.1f}")
+        print()
 
     try:
         while True:
-            if capture.error is not None:
-                raise RuntimeError(f"capture failed: {capture.error}")
+            if source.error is not None:
+                raise RuntimeError(f"source failed: {source.error}")
             try:
-                frame, ts, _bb = capture.frame_queue.get(timeout=0.5)
+                frame, ts, _bb = source.frame_queue.get(timeout=0.05 if show else 0.5)
             except Empty:
                 frame = None
+                if replay and source.done and source.frame_queue.empty() and not show:
+                    break
 
             if frame is not None:
                 last_frame = frame
+                rec.write(frame, ts)
                 if engine.calib is None and not mc.active:
                     engine.auto_calibrate(frame)
                 if not mc.active:
                     engine.process(frame, ts)
+                    logger.observe(engine, ts)
                 fps_n += 1
                 now = time.perf_counter()
                 if now - fps_t >= 1.0:
@@ -721,11 +999,17 @@ def main():
                 else:
                     engine.draw(view)
                     p = engine.last_pred
-                    lines = [f"{engine.status}   wheel {abs(engine.wheel.omega) * 60 / TWO_PI:.1f} rpm   {fps:.0f} fps"]
+                    lines = [f"{engine.status}   wheel {abs(engine.wheel.omega) * 60 / TWO_PI:.1f} rpm   {fps:.0f} fps"
+                             + ("   [REC]" if rec.on else "") + ("   [REPLAY]" if replay else "")]
                     if p:
                         lines.append(f"drop {p['t_drop']}s  ->  {p['center_pocket']}  zone {p['target_pockets']}  +/-{p['spread']}")
-                    bb = cfg["capture_bbox"]
-                    lines.append(f"area {bb['width']}x{bb['height']} @ {bb['left']},{bb['top']}")
+                    else:
+                        lines.append("")
+                    if not replay:
+                        bb = cfg["capture_bbox"]
+                        lines.append(f"area {bb['width']}x{bb['height']} @ {bb['left']},{bb['top']}")
+                    if logger.prompt():
+                        lines.append(logger.prompt())
                     hud_text(view, lines)
                 cv2.imshow(MON_WIN, view)
 
@@ -733,9 +1017,7 @@ def main():
             if k == -1:
                 continue
             ch = k & 0xFF
-            if ch in (ord("q"), 27):
-                break
-            elif k in KEY_LEFT:
+            if k in KEY_LEFT:
                 move_bbox(dx=-10)
             elif k in KEY_RIGHT:
                 move_bbox(dx=10)
@@ -743,15 +1025,27 @@ def main():
                 move_bbox(dy=-10)
             elif k in KEY_DOWN:
                 move_bbox(dy=10)
+            elif logger.key(ch):
+                pass                      # digits / Enter / Backspace / X while a result is pending
+            elif ch in (ord("q"), 27):
+                break
             elif ch in (ord("+"), ord("=")):
                 move_bbox(dw=40)
             elif ch in (ord("-"), ord("_")):
                 move_bbox(dw=-40)
-            elif ch == ord("r"):
+            elif ch == ord("v") and last_frame is not None:
+                if rec.on:
+                    rec.stop()
+                else:
+                    rec.start((last_frame.shape[1], last_frame.shape[0]))
+            elif ch == ord("s"):
+                print_stats()
+            elif ch == ord("r") and not replay:
                 bb = pick_region(cfg)
                 if bb:
+                    rec.stop()
                     cfg["capture_bbox"] = bb
-                    capture.set_bbox(bb)
+                    source.set_bbox(bb)
                     engine.calib = None
                     cfg["calib"] = None
                     engine.reset_tracking()
@@ -768,8 +1062,11 @@ def main():
         print(f"[!] Fatal: {e}")
         pause_exit()
     finally:
+        if logger.awaiting is not None:
+            logger._write(logger.awaiting)
+        rec.stop()
         save_config(cfg)
-        capture.stop()
+        source.stop()
         cv2.destroyAllWindows()
 
 
